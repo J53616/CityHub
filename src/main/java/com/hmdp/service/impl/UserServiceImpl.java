@@ -65,7 +65,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
         //4.保存验证码到redis
        stringRedisTemplate.opsForValue().set(RedisConstants.LOGIN_CODE_KEY +phone,code,2, TimeUnit.MINUTES);
         //5.发送验证码
-        log.info("短信验证码发送成功：{}",code);
+        log.debug("登录验证码已生成");
 
         return Result.ok();
 

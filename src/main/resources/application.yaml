@@ -5,14 +5,14 @@ spring:
     name: hmdp
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://127.0.0.1:3306/dingping?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
-    username: root
-    password: 290390
+    url: ${CITYHUB_DB_URL:jdbc:mysql://127.0.0.1:3306/dingping?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true}
+    username: ${CITYHUB_DB_USER:root}
+    password: ${CITYHUB_DB_PASSWORD:}
   data:
     redis:
       host: 127.0.0.1
       port: 6379
-      password: 9b09b97b22181283
+      password: ${CITYHUB_REDIS_PASSWORD:}
       lettuce:
         pool:
           max-active: 30
@@ -34,3 +34,8 @@ mybatis-plus:
 logging:
   level:
     com.hmdp: debug
+
+cityhub:
+  admin-ids: ${CITYHUB_ADMIN_IDS:}
+  upload-dir: ${CITYHUB_UPLOAD_DIR:./uploads}
+  mock-payment: ${CITYHUB_MOCK_PAYMENT:false}

@@ -13,8 +13,6 @@ echo ============================================
 REM ---------- 路径配置（按需修改） ----------
 set "MYSQL_BASE=D:\dev\mysql\mysql-8.0.28-winx64"
 set "MYSQL_DATA=D:\dev\mysql\cityhub-data"
-set "MYSQL_PWD=290390"
-set "REDIS_PWD=9b09b97b22181283"
 set "ROCKETMQ_HOME=D:\rocketmq\rocketmq-all-5.1.4-bin-release"
 set "JAVA_HOME=C:\Program Files\Eclipse Adoptium\jdk-21.0.6.7-hotspot"
 
@@ -42,7 +40,11 @@ if !errorlevel!==0 (
     docker start cityhub-redis >nul 2>&1
     if !errorlevel!==0 (
         echo       容器不存在，创建新容器 ...
-        docker run -d --name cityhub-redis -p 6379:6379 redis:7 redis-server --requirepass %REDIS_PWD% >nul 2>&1
+        if not defined CITYHUB_REDIS_PASSWORD (
+            echo 请先设置 CITYHUB_REDIS_PASSWORD
+            exit /b 1
+        )
+        docker run -d --name cityhub-redis -p 127.0.0.1:6379:6379 redis:7 redis-server --requirepass "!CITYHUB_REDIS_PASSWORD!" >nul 2>&1
     )
     timeout /t 3 /nobreak >nul
     docker ps --filter "name=cityhub-redis" --format "{{.Status}}" | findstr "Up" >nul

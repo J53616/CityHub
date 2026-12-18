@@ -59,24 +59,21 @@ import java.util.stream.Collectors;
  *
  * <p><b>前置条件</b>：MySQL / Redis / RocketMQ 三个依赖均已启动（本测试会连真实容器）。</p>
  *
- * <p><b>入口限流怎么绕过</b>：秒杀接口挂 {@code @RateLimit(time=1, count=5, limitType=IP)}，
- * 本机压测所有请求的 {@code remoteAddr} 都是 127.0.0.1，每秒只放行 5 个请求、测试必然失败。
- * 这里利用 {@code RateLimitAspect#getIp()} 优先读 {@code X-Forwarded-For} 的行为，
- * 给每个请求伪造不同的 IP 头，让它们各落各的限流桶。
- * 注意：这恰恰暴露了 IP 限流的真实风险——<b>XFF 是客户端可控的</b>，详见面试文档 Q8。</p>
- *
+ * 测试通过测试配置关闭限流切面，单独验证抢购业务。
  * <p><b>副作用与清理</b>：测试会插入临时券与订单，结束后按 voucherId 清理 DB 与 Redis。
  * 订单号 {@code RedisIdWorker} 无机器位、是"时间戳+序列"拼接，无法按 ID 区间清扫，
  * 故一律按 voucher_id 删除。</p>
  */
 @Slf4j
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(properties = {"cityhub.rate-limit.enabled=false", "server.tomcat.accept-count=2048"}, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @AutoConfigureMockMvc
 class SeckillConcurrencyTest {
 
     // ---------------- 压测参数 ----------------
     /** 并发竞争者数量（受限于 tb_user 里的用户数，实际取两者较小值） */
     private static final int CONCURRENCY = 1000;
+    private final AtomicInteger httpErrors = new AtomicInteger();
+    private final AtomicInteger refusedConnections = new AtomicInteger();
     /** 秒杀券库存：最终应当恰好卖出这么多单 */
     private static final int STOCK = 100;
     /** 等待异步落库完成的上限 */
@@ -131,6 +128,7 @@ class SeckillConcurrencyTest {
                 if (body != null && body.contains("\"success\":true")) {
                     successCount++;
                 } else {
+                    Assert.isTrue(body != null && body.contains("库存不足"), "意外的秒杀失败响应");
                     failCount++;
                 }
             }
@@ -139,11 +137,14 @@ class SeckillConcurrencyTest {
             // 4.等待异步落库排空（MQ 消费者是异步的，不能立即断言 DB）
             long dbOrders = awaitDbOrdersSettled(voucherId, successCount);
 
+            Assert.isTrue(httpErrors.get() == 0, "HTTP 请求发生传输异常");
             // 5.断言：不超卖
             Assert.isTrue(successCount == STOCK,
                     String.format("❌ 超卖或少卖！成功响应 %d 笔，预期恰好 %d 笔", successCount, STOCK));
             Assert.isTrue(dbOrders == STOCK,
                     String.format("❌ DB 落库订单数 %d，预期 %d（可能 MQ 丢消息或消费者异常）", dbOrders, STOCK));
+
+            Assert.isTrue(seckillVoucherService.getById(voucherId).getStock() == 0, "MySQL 库存未扣完");
 
             // 6.断言：一人一单
             long duplicated = countDuplicateUsers(voucherId);
@@ -274,26 +275,23 @@ class SeckillConcurrencyTest {
         List<String> bodies = new CopyOnWriteArrayList<>();
         CountDownLatch startGate = new CountDownLatch(1);
         CountDownLatch finishLatch = new CountDownLatch(tokens.size());
-        AtomicInteger httpErrors = new AtomicInteger();
         ConcurrentHashMap<String, AtomicInteger> errorTypes = new ConcurrentHashMap<>();
         long startNanos = System.nanoTime();
 
         for (int i = 0; i < tokens.size(); i++) {
             final String token = tokens.get(i);
-            // 每个请求伪造一个不同的来源 IP，绕开 IP 维度限流
-            final String fakeIp = "10.0." + (i / 250) + "." + (i % 250 + 1);
 
             executor.execute(() -> {
                 try {
                     startGate.await();
                     HttpHeaders headers = new HttpHeaders();
                     headers.set("authorization", token);
-                    headers.set("X-Forwarded-For", fakeIp);
-                    String body = restTemplate.exchange(
-                            url, HttpMethod.POST, new HttpEntity<>(headers), String.class).getBody();
+                    String body = postOnceConnected(restTemplate, url, headers);
                     bodies.add(body == null ? "" : body);
                 } catch (Exception e) {
-                    httpErrors.incrementAndGet();
+                    if (httpErrors.incrementAndGet() == 1) {
+                        log.error("首个 HTTP 异常", e);
+                    }
                     String errorType = e instanceof RestClientResponseException responseException
                             ? "HTTP " + responseException.getStatusCode().value()
                             : e.getClass().getSimpleName();
@@ -312,8 +310,9 @@ class SeckillConcurrencyTest {
         executor.shutdown();
 
         Assert.isTrue(done, "并发请求未在超时时间内全部返回");
+        log.info("TCP connect retries: {}", refusedConnections.get());
         if (httpErrors.get() > 0) {
-            log.warn("有 {} 个请求发生传输层异常（计入失败响应），分类: {}", httpErrors.get(), errorTypes);
+            log.warn("有 {} 个请求发生传输层异常，分类: {}", httpErrors.get(), errorTypes);
         }
         log.info("HTTP 并发阶段：请求 {}，耗时 {} ms，吞吐约 {} req/s",
                 tokens.size(), elapsedMillis,
@@ -321,6 +320,21 @@ class SeckillConcurrencyTest {
         Assert.isTrue(bodies.size() == tokens.size(),
                 String.format("响应数 %d 与请求数 %d 不一致", bodies.size(), tokens.size()));
         return bodies;
+    }
+
+    // Windows 本机突发连接可能在建立 TCP 连接前被拒绝。仅重试尚未发出 HTTP 请求的连接。
+    private String postOnceConnected(RestTemplate client, String url, HttpHeaders headers) throws InterruptedException {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return client.exchange(url, HttpMethod.POST, new HttpEntity<>(headers), String.class).getBody();
+            } catch (org.springframework.web.client.ResourceAccessException ex) {
+                if (!(ex.getMostSpecificCause() instanceof java.net.ConnectException) || attempt >= 12) {
+                    throw ex;
+                }
+                refusedConnections.incrementAndGet();
+                Thread.sleep(java.util.concurrent.ThreadLocalRandom.current().nextLong(100, 600));
+            }
+        }
     }
 
     /**
@@ -388,6 +402,8 @@ class SeckillConcurrencyTest {
             voucherService.removeById(voucherId);
             stringRedisTemplate.delete(RedisConstants.SECKILL_STOCK_KEY + voucherId);
             stringRedisTemplate.delete(RedisConstants.SECKILL_ORDER_KEY + voucherId);
+            stringRedisTemplate.delete("seckill:owners:" + voucherId);
+            stringRedisTemplate.delete("seckill:window:" + voucherId);
             log.info("压测数据已清理：voucherId: {}，删除订单 {} 条", voucherId, removed);
         } catch (Exception e) {
             log.error("清理压测数据失败，请手动检查 voucherId: {}", voucherId, e);

@@ -1,18 +1,18 @@
 package com.hmdp.utils;
 
-import cn.hutool.core.util.BooleanUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
-import com.hmdp.entity.Shop;
+import jakarta.annotation.PreDestroy;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import java.util.List;
+import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 import java.util.function.Function;
 
 @Slf4j
@@ -82,127 +82,127 @@ public class CacheClient {
     }
 
 
-    private static final ExecutorService CACHE_REBUILD_EXECUTOR= Executors.newFixedThreadPool(10);
-    public <R,ID> R queryWithLogicalExpire(
-            String keyPrefix,ID id,Class<R> type,Function<ID,R> dbFallback,Long time,TimeUnit unit){
-        String key=keyPrefix+id;
-        //1.尝试从Redis查询商铺缓存
-        String json = stringRedisTemplate.opsForValue().get(key);
-        //2.判断缓存是否存在
-        if(StrUtil.isBlank(json)) { //判断字符串既不为null，也不是空字符串(""),且也不是空白字符
-            //3.不存在，返回商铺信息
-            return null;
+    private final ThreadPoolExecutor rebuilds = new ThreadPoolExecutor(
+            10, 10, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(100));
 
-        }
-
-        //4.存在，将json反序列化为对象
-        RedisData redisData = JSONUtil.toBean(json, RedisData.class);
-        R shop = JSONUtil.toBean((JSONObject) redisData.getData(),type);
-        LocalDateTime expireTime = redisData.getExpireTime();
-        //5.判断是否过期
-        if(expireTime.isAfter(LocalDateTime.now())) {
-            //5.1.未过期，直接返回店铺信息
-            return shop;
-        }
-        //5.2.已过期，需要返回缓存重建
-        //6.缓存重建
-        //6.1.获取互斥锁
-        String lockKey=RedisConstants.LOCK_SHOP_KEY+id;
-        boolean isLock = tryLock(lockKey);
-        //6.2.判断是否获取锁成功
-        if(isLock){
-            //  6.3.成功，开启独立线程实现缓存重建
-            CACHE_REBUILD_EXECUTOR.submit(()->{
-                try {
-                   //查询数据库
-                    R r1= dbFallback.apply(id);
-                    //写入redis
-                    this.setWithLogicalExpire(key,r1,time,unit);
-                } catch (Exception e) {
-                    throw new RuntimeException(e);
-                }finally {
-                    //释放锁
-                    unLock(key);
-                }
-            });
-
-        }
-
-        //6.4.返回过期的商铺信息
-        return shop;
-
+    @PreDestroy
+    public void shutdown() {
+        rebuilds.shutdown();
     }
-    /**
-     * 逻辑过期 + 缓存穿透的组合方案（主路径推荐）：
-     * <ul>
-     *   <li>缓存 miss 时回源 DB：存在则写入逻辑过期缓存；<b>不存在则缓存空值（短 TTL）</b>，防穿透；</li>
-     *   <li>缓存命中且未过期：直接返回；</li>
-     *   <li>缓存命中但逻辑过期：抢互斥锁 + 线程池异步重建，所有请求立即返回旧数据（防击穿，AP）。</li>
-     * </ul>
-     */
-    public <R, ID> R queryWithLogicalExpireAndPassThrough(
-            String keyPrefix, ID id, Class<R> type, Function<ID, R> dbFallback, Long time, TimeUnit unit) {
-        String key = keyPrefix + id;
-        String json = stringRedisTemplate.opsForValue().get(key);
-        // 1.缓存 miss：仅当 key 完全不存在（get 返回 null）才回源 DB
-        if (json == null) {
-            R dbData = dbFallback.apply(id);
-            if (dbData == null) {
-                // 1.1 数据库无此数据：缓存空值（空字符串 null 标记），短 TTL，防穿透
-                stringRedisTemplate.opsForValue()
-                        .set(key, "", RedisConstants.CACHE_NULL_TTL, TimeUnit.MINUTES);
+
+    private static final DefaultRedisScript<Long> UNLOCK = new DefaultRedisScript<>("""
+            if redis.call('GET', KEYS[1]) == ARGV[1] then
+                return redis.call('DEL', KEYS[1])
+            end
+            return 0
+            """, Long.class);
+
+    // 更新店铺时同时删除锁与缓存；旧查询即使随后完成也不能覆盖新值。
+    private static final DefaultRedisScript<Long> PUBLISH = new DefaultRedisScript<>("""
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+            return 1
+            """, Long.class);
+
+    public void invalidateShop(String key) {
+        if (!key.startsWith(RedisConstants.CACHE_SHOP_KEY)) {
+            throw new IllegalArgumentException("无效店铺缓存键");
+        }
+        stringRedisTemplate.delete(List.of(key, lockKey(key)));
+    }
+
+    private String lockKey(String key) {
+        return RedisConstants.LOCK_SHOP_KEY + key;
+    }
+
+    public <R, ID> R queryWithLogicalExpire(String prefix, ID id, Class<R> type,
+            Function<ID, R> loader, Long time, TimeUnit unit) {
+        return query(prefix + id, type, () -> loader.apply(id), unit.toSeconds(time), false);
+    }
+
+    public <R, ID> R queryWithLogicalExpireAndPassThrough(String prefix, ID id, Class<R> type,
+            Function<ID, R> loader, Long time, TimeUnit unit) {
+        return query(prefix + id, type, () -> loader.apply(id), unit.toSeconds(time), true);
+    }
+
+    private <R> R query(String key, Class<R> type, java.util.function.Supplier<R> loader,
+                        long seconds, boolean loadMissing) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RedisConstants.LOCK_SHOP_TTL);
+        String lock = lockKey(key);
+        String owner = UUID.randomUUID().toString();
+        while (true) {
+            String json = stringRedisTemplate.opsForValue().get(key);
+            if (json != null && json.isEmpty()) {
                 return null;
             }
-            // 1.2 数据库有数据：写入逻辑过期缓存（含物理 TTL 兜底）
-            this.setWithLogicalExpire(key, dbData, time, unit);
-            return dbData;
-        }
-        // 2.命中空值标记（空字符串）：说明数据库无此数据，直接返回 null，不再回源 DB
-        //   （注意：此分支必须用 json.isEmpty() 区分于 miss，不能走 StrUtil.isBlank——否则 "" 会被当 miss 每次回源，防穿透失效）
-        if (json.isEmpty()) {
-            return null;
-        }
-        // 3.缓存命中非空数据：解析逻辑过期信息
-        RedisData redisData = JSONUtil.toBean(json, RedisData.class);
-        R data = JSONUtil.toBean((JSONObject) redisData.getData(), type);
-        if (redisData.getExpireTime().isAfter(LocalDateTime.now())) {
-            // 3.1 未过期，直接返回
-            return data;
-        }
-        // 3.2 已过期：抢互斥锁，抢到者异步重建，其余请求返回旧数据（防击穿）
-        boolean isLock = tryLock(RedisConstants.LOCK_SHOP_KEY + id);
-        if (isLock) {
-            CACHE_REBUILD_EXECUTOR.submit(() -> {
-                try {
-                    R r1 = dbFallback.apply(id);
-                    if (r1 != null) {
-                        this.setWithLogicalExpire(key, r1, time, unit);
+            if (json != null) {
+                RedisData cached = JSONUtil.toBean(json, RedisData.class);
+                R data = JSONUtil.toBean((JSONObject) cached.getData(), type);
+                if (!cached.getExpireTime().isAfter(LocalDateTime.now()) && acquire(lock, owner)) {
+                    try {
+                        rebuilds.execute(() -> {
+                            try {
+                                if (json.equals(stringRedisTemplate.opsForValue().get(key))) {
+                                    refresh(key, owner, loader, seconds);
+                                }
+                            } catch (RuntimeException ex) {
+                                log.error("缓存重建失败，key={}", key, ex);
+                            } finally {
+                                unlock(lock, owner);
+                            }
+                        });
+                    } catch (RejectedExecutionException busy) {
+                        unlock(lock, owner);
                     }
-                } catch (Exception e) {
-                    log.error("异步重建缓存失败，key: {}", key, e);
-                } finally {
-                    unLock(RedisConstants.LOCK_SHOP_KEY + id);
                 }
-            });
+                return data;
+            }
+            if (!loadMissing) {
+                return null;
+            }
+            if (acquire(lock, owner)) {
+                try {
+                    if (stringRedisTemplate.opsForValue().get(key) == null) {
+                        return refresh(key, owner, loader, seconds);
+                    }
+                } finally {
+                    unlock(lock, owner);
+                }
+                continue;
+            }
+            if (System.nanoTime() >= deadline) {
+                throw new IllegalStateException("缓存重建超时");
+            }
+            try {
+                Thread.sleep(25);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("等待缓存时被中断", interrupted);
+            }
         }
-        return data;
     }
 
-    /**
-     * 创建锁
-     * @param key
-     * @return
-     */
-    private boolean tryLock(String key){
-        Boolean flag = stringRedisTemplate.opsForValue().setIfAbsent(key, "1", 10, TimeUnit.SECONDS);
-        return BooleanUtil.isTrue(flag);
+    private boolean acquire(String lock, String owner) {
+        return Boolean.TRUE.equals(stringRedisTemplate.opsForValue()
+                .setIfAbsent(lock, owner, RedisConstants.LOCK_SHOP_TTL, TimeUnit.SECONDS));
     }
 
-    /**
-     * 封闭锁
-     * @param key
-     */
-    private void unLock(String key){
-        stringRedisTemplate.delete(key);
+    private void unlock(String lock, String owner) {
+        stringRedisTemplate.execute(UNLOCK, List.of(lock), owner);
+    }
+
+    private <R> R refresh(String key, String owner, java.util.function.Supplier<R> loader, long seconds) {
+        R value = loader.get();
+        String json = "";
+        long ttl = TimeUnit.MINUTES.toSeconds(RedisConstants.CACHE_NULL_TTL);
+        if (value != null) {
+            RedisData data = new RedisData();
+            data.setData(value);
+            data.setExpireTime(LocalDateTime.now().plusSeconds(seconds));
+            json = JSONUtil.toJsonStr(data);
+            ttl = seconds + PHYSICAL_TTL_REMAIN;
+        }
+        stringRedisTemplate.execute(PUBLISH, List.of(lockKey(key), key), owner, json, Long.toString(ttl));
+        return value;
     }
 }

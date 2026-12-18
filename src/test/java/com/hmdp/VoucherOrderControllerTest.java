@@ -43,6 +43,9 @@ class VoucherOrderControllerTest {
     @Resource
     private ObjectMapper mapper;
 
+    @Resource
+    private org.springframework.data.redis.core.StringRedisTemplate redis;
+
 
 
     @Test
@@ -67,7 +70,7 @@ class VoucherOrderControllerTest {
                             .andReturn().getResponse().getContentAsString();
                     Result result = mapper.readerFor(Result.class).readValue(codeJson);
                     Assert.isTrue(result.getSuccess(), String.format("获取“%s”手机号的验证码失败", phone));
-                    String code = result.getData().toString();
+                    String code = redis.opsForValue().get(com.hmdp.utils.RedisConstants.LOGIN_CODE_KEY + phone);
                     LoginFormDTO formDTO = LoginFormDTO.builder().code(code).phone(phone).build();
                     String json = mapper.writeValueAsString(formDTO);
                     // token
@@ -79,9 +82,10 @@ class VoucherOrderControllerTest {
                     Assert.isTrue(result.getSuccess(), String.format("获取“%s”手机号的token失败,json为“%s”", phone, json));
                     String token = result.getData().toString();
                     tokenList.add(token);
-                    countDownLatch.countDown();
                 } catch (Exception e) {
                     e.printStackTrace();
+                } finally {
+                    countDownLatch.countDown();
                 }
             });
         });
@@ -94,7 +98,7 @@ class VoucherOrderControllerTest {
 
     private static void writeToTxt(List<String> list, String suffixPath) throws Exception {
         // 1. 创建文件
-        File file = new File(System.getProperty("user.dir") + "\\src\\main\\resources" + suffixPath);
+        File file = new File(System.getProperty("user.dir") + "\\target" + suffixPath);
         if (!file.exists()) {
             file.createNewFile();
         }

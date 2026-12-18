@@ -1,5 +1,7 @@
 package com.hmdp.controller;
 
+import com.hmdp.annotation.AdminOnly;
+
 
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -42,6 +44,7 @@ public class ShopController {
      * @param shop 商铺数据
      * @return 商铺id
      */
+    @AdminOnly
     @PostMapping
     public Result saveShop(@RequestBody Shop shop) {
         // 写入数据库
@@ -55,6 +58,7 @@ public class ShopController {
      * @param shop 商铺数据
      * @return 无
      */
+    @AdminOnly
     @PutMapping
     public Result updateShop(@RequestBody Shop shop) {
         // 写入数据库

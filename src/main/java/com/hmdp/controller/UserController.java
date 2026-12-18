@@ -10,7 +10,7 @@ import com.hmdp.entity.UserInfo;
 import com.hmdp.service.IUserInfoService;
 import com.hmdp.service.IUserService;
 import com.hmdp.utils.UserHolder;
-import io.reactivex.Single;
+import com.hmdp.utils.RedisConstants;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -64,9 +64,10 @@ public class UserController {
      * @return 无
      */
     @PostMapping("/logout")
-    public Result logout(){
+    public Result logout(@RequestHeader("authorization") String token) {
+        redisTemplate.delete(RedisConstants.LOGIN_USER_KEY + token);
         UserHolder.removeUser();
-        return Result.fail("功能未完成");
+        return Result.ok();
     }
 
     @GetMapping("/me")

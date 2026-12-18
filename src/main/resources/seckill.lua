@@ -1,37 +1,19 @@
--- 1.参数列表
---1.1.优惠券id
-local voucherId=ARGV[1]
---1.2.用户id
-local userId=ARGV[2]
---1.3.订单id
-local orderId=ARGV[3]
+-- KEYS: stock, buyers, campaign window, reservation owners, pending orders
+-- ARGV: voucher ID, user ID, order ID (keep IDs as strings to preserve all 64 bits)
+local stock = tonumber(redis.call('GET', KEYS[1]))
+if not stock then return -1 end
+local window = redis.call('HMGET', KEYS[3], 'begin', 'end')
+if not window[1] or not window[2] then return -2 end
+local clock = redis.call('TIME')
+local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+if now < tonumber(window[1]) then return 3 end
+if now >= tonumber(window[2]) then return 4 end
+if stock <= 0 then return 1 end
+if redis.call('SISMEMBER', KEYS[2], ARGV[2]) == 1 then return 2 end
 
--- 2.数据key
---2.1.库存key
-local stockKey='seckill:stock:' .. voucherId
---2.2.订单key
-local orderKey='seckill:order:' .. voucherId
-
--- 3.脚本业务
---3.1.判断库存是否充足
-local stock = tonumber(redis.call('get', stockKey))
-if stock == nil then
-    --print("库存获取失败: " .. stockKey)
-    return -1
-end
-
-if (stock<= 0) then
-    --3.2.库存不足，返回1
-    return 1
-end
---3.3.判断用户是否下单
-if(redis.call('sismember',orderKey,userId)==1) then
-    --3.4.存在，说明重复下单，返回2
-    return 2
-end
--- 3.5.扣库存 incrby stockKey -1
-redis.call('incrby',stockKey,-1)
--- 3.6.下单(保存)用户 sadd orderKey userId
-redis.call('sadd',orderKey,userId)
--- 3.7. 发消息到消息队列中（现由 RocketMQ 异步落库，不再使用 Redis Stream）
--- redis.call('xadd','stream.orders','*', 'userId',userId,'voucherId',voucherId,'id',orderId)
+local event = ARGV[3] .. ':' .. ARGV[1] .. ':' .. ARGV[2]
+redis.call('ZADD', KEYS[5], now + 10000, event)
+redis.call('HSET', KEYS[4], ARGV[2], ARGV[3])
+redis.call('SADD', KEYS[2], ARGV[2])
+redis.call('DECR', KEYS[1])
+return 0

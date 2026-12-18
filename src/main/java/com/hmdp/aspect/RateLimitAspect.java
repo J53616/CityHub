@@ -1,6 +1,5 @@
 package com.hmdp.aspect;
 
-import cn.hutool.core.util.StrUtil;
 import com.hmdp.annotation.RateLimit;
 import com.hmdp.enums.LimitType;
 import com.hmdp.exception.RateLimitException;
@@ -18,7 +17,6 @@ import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
 import jakarta.annotation.Resource;
-import jakarta.servlet.http.HttpServletRequest;
 import java.util.Collections;
 import java.util.UUID;
 
@@ -35,6 +33,7 @@ import java.util.UUID;
  */
 @Slf4j
 @Aspect
+@org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name = "cityhub.rate-limit.enabled", matchIfMissing = true)
 @Component
 public class RateLimitAspect {
 
@@ -56,14 +55,13 @@ public class RateLimitAspect {
     public Object around(ProceedingJoinPoint joinPoint, RateLimit rateLimit) throws Throwable {
         MethodSignature signature = (MethodSignature) joinPoint.getSignature();
         // 1.拼接限流 key（按维度）
-        String key = buildKey(signature.getName(), rateLimit);
+        String key = buildKey(signature.getMethod().toGenericString(), rateLimit);
         // 2.执行 Lua 脚本做滑动窗口计数
         Long result = stringRedisTemplate.execute(
                 LIMIT_SCRIPT,
                 Collections.singletonList(key),
                 String.valueOf(rateLimit.time()),
                 String.valueOf(rateLimit.count()),
-                String.valueOf(System.currentTimeMillis()),
                 // member 必须唯一：同一毫秒内的并发请求若共用时间戳作 member 会被 ZADD 覆盖，
                 // 使 ZCARD 偏小、放行数超过阈值（突发流量下限流失效）
                 UUID.randomUUID().toString()
@@ -77,55 +75,19 @@ public class RateLimitAspect {
         return joinPoint.proceed();
     }
 
-    /**
-     * 按限流维度拼接 Redis key：
-     * <ul>
-     *   <li>DEFAULT：rate:limit:{方法名}</li>
-     *   <li>IP：rate:limit:ip:{客户端IP}，未拿到 IP 时退化为全局</li>
-     *   <li>USER：rate:limit:user:{用户id}，未登录时退化为全局</li>
-     * </ul>
-     */
-    private String buildKey(String methodName, RateLimit rateLimit) {
-        LimitType limitType = rateLimit.limitType();
-        String key = KEY_PREFIX + limitType.name().toLowerCase() + ":";
-        if (limitType == LimitType.IP) {
-            String ip = getIp();
-            if (StrUtil.isBlank(ip)) {
-                return KEY_PREFIX + methodName;
+    private String buildKey(String method, RateLimit rateLimit) {
+        String prefix = KEY_PREFIX + method;
+        if (rateLimit.limitType() == LimitType.IP) {
+            ServletRequestAttributes attributes =
+                    (ServletRequestAttributes) RequestContextHolder.getRequestAttributes();
+            if (attributes != null) {
+                // 由容器按可信代理配置解析客户端地址。
+                return prefix + ":ip:" + attributes.getRequest().getRemoteAddr();
             }
-            return key + ip;
         }
-        if (limitType == LimitType.USER) {
-            if (UserHolder.getUser() == null) {
-                return KEY_PREFIX + methodName;
-            }
-            return key + UserHolder.getUser().getId();
+        if (rateLimit.limitType() == LimitType.USER && UserHolder.getUser() != null) {
+            return prefix + ":user:" + UserHolder.getUser().getId();
         }
-        return KEY_PREFIX + methodName;
-    }
-
-    /**
-     * 获取客户端 IP。优先取 X-Forwarded-For（经过反向代理时携带真实 IP），
-     * 取不到再用 Servlet 的 remoteAddr。
-     */
-    private String getIp() {
-        ServletRequestAttributes attributes =
-                (ServletRequestAttributes) RequestContextHolder.getRequestAttributes();
-        if (attributes == null) {
-            return null;
-        }
-        HttpServletRequest request = attributes.getRequest();
-        String ip = request.getHeader("X-Forwarded-For");
-        if (StrUtil.isBlank(ip) || "unknown".equalsIgnoreCase(ip)) {
-            ip = request.getHeader("X-Real-IP");
-        }
-        if (StrUtil.isBlank(ip) || "unknown".equalsIgnoreCase(ip)) {
-            ip = request.getRemoteAddr();
-        }
-        // 多级代理时 X-Forwarded-For 为逗号分隔的多个 IP，取第一个
-        if (ip != null && ip.contains(",")) {
-            ip = ip.split(",")[0].trim();
-        }
-        return ip;
+        return prefix;
     }
 }

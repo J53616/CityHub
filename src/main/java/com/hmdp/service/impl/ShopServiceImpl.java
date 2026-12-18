@@ -10,6 +10,7 @@ import com.hmdp.mapper.ShopMapper;
 import com.hmdp.service.IShopService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.utils.CacheClient;
+import com.hmdp.utils.AfterCommit;
 import com.hmdp.utils.RedisConstants;
 import com.hmdp.utils.SystemConstants;
 import org.springframework.data.geo.Distance;
@@ -43,7 +44,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     private StringRedisTemplate stringRedisTemplate;
 
     @Resource
-    private CacheClient clientClient;
+    private CacheClient cacheClient;
 
     @Resource
     private RocketMQTemplate rocketMQTemplate;
@@ -54,7 +55,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     public Result queryById(Long id){
 
         //逻辑过期解决缓存击穿 + 空值解决缓存穿透（组合方案，见 CacheClient#queryWithLogicalExpireAndPassThrough）
-        Shop shop = clientClient.
+        Shop shop = cacheClient.
                 queryWithLogicalExpireAndPassThrough(CACHE_SHOP_KEY, id, Shop.class, this::getById, CACHE_SHOP_TTL, TimeUnit.MINUTES);
         if(shop==null){
 
@@ -71,12 +72,16 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         if(id==null){
             return Result.fail("店铺id不能为空");
         }
-        //1.先修改数据库
-        updateById(shop);
-        //2.删除缓存；删除失败时发 RocketMQ 补偿消息重试删除，配合物理 TTL 兜底保证最终一致性
-        String cacheKey = CACHE_SHOP_KEY + shop.getId();
+        if (!updateById(shop)) {
+            return Result.fail("店铺不存在");
+        }
+        AfterCommit.run(() -> invalidateShop(CACHE_SHOP_KEY + id));
+        return Result.ok();
+    }
+
+    private void invalidateShop(String cacheKey) {
         try {
-            stringRedisTemplate.delete(cacheKey);
+            cacheClient.invalidateShop(cacheKey);
         } catch (Exception e) {
             log.error("删除缓存失败，发送 RocketMQ 补偿重试，key: {}", cacheKey, e);
             try {
@@ -85,7 +90,6 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
                 log.error("发送缓存删除补偿消息失败，key: {}", cacheKey, ex);
             }
         }
-        return Result.ok();
     }
 
     @Override

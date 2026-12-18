@@ -1,5 +1,7 @@
 package com.hmdp.controller;
 
+import com.hmdp.annotation.AdminOnly;
+
 
 import com.hmdp.dto.Result;
 import com.hmdp.entity.Voucher;
@@ -28,9 +30,10 @@ public class VoucherController {
      * @param voucher 优惠券信息
      * @return 优惠券id
      */
+    @AdminOnly
     @PostMapping
     public Result addVoucher(@RequestBody Voucher voucher) {
-        voucherService.addSeckillVoucher(voucher);
+        voucherService.save(voucher);
         return Result.ok(voucher.getId());
     }
 
@@ -39,6 +42,7 @@ public class VoucherController {
      * @param voucher 优惠券信息，包含秒杀信息
      * @return 优惠券id
      */
+    @AdminOnly
     @PostMapping("seckill")
     public Result addSeckillVoucher(@RequestBody Voucher voucher) {
         voucherService.addSeckillVoucher(voucher);
@@ -56,7 +60,7 @@ public class VoucherController {
     }
 
     /**
-     * 查询秒杀券实时剩余库存（高频轮询走 Caffeine 本地缓存 + Redis，不触 DB）
+     * 从 Redis 查询秒杀券剩余库存
      * @param id 秒杀券id
      * @return 剩余库存：≥0 为剩余量；-1 表示券不存在/秒杀未预热
      */

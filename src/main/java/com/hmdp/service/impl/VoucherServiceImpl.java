@@ -7,8 +7,9 @@ import com.hmdp.mapper.VoucherMapper;
 import com.hmdp.entity.SeckillVoucher;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherService;
+import com.hmdp.utils.AfterCommit;
+import com.hmdp.utils.OrderReservations;
 import com.hmdp.utils.RedisConstants;
-import com.hmdp.utils.SeckillStockCache;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -16,7 +17,6 @@ import org.springframework.transaction.annotation.Transactional;
 import jakarta.annotation.Resource;
 import java.util.List;
 
-import static com.hmdp.utils.RedisConstants.SECKILL_STOCK_KEY;
 
 /**
  * <p>
@@ -32,9 +32,9 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     @Resource
     private ISeckillVoucherService seckillVoucherService;
     @Resource
-    private StringRedisTemplate stringRedisTemplate;
+    private OrderReservations reservations;
     @Resource
-    private SeckillStockCache seckillStockCache;
+    private StringRedisTemplate redis;
 
     @Override
     public Result queryVoucherOfShop(Long shopId) {
@@ -47,6 +47,11 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     @Override
     @Transactional
     public void addSeckillVoucher(Voucher voucher) {
+        if (voucher.getBeginTime() == null || voucher.getEndTime() == null
+                || !voucher.getBeginTime().isBefore(voucher.getEndTime())
+                || voucher.getStock() == null || voucher.getStock() < 0) {
+            throw new IllegalArgumentException("秒杀时间或库存无效");
+        }
         // 保存优惠券
         save(voucher);
         // 保存秒杀信息
@@ -56,17 +61,12 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
         seckillVoucher.setBeginTime(voucher.getBeginTime());
         seckillVoucher.setEndTime(voucher.getEndTime());
         seckillVoucherService.save(seckillVoucher);
-        //保存秒杀得库存到redis
-        stringRedisTemplate.opsForValue().set(SECKILL_STOCK_KEY +voucher.getId(),voucher.getStock().toString());
-        // 预热后主动失效本地缓存，避免旧值残留
-        seckillStockCache.invalidate(voucher.getId());
+        AfterCommit.run(() -> reservations.initialize(seckillVoucher));
     }
 
     @Override
     public Integer querySeckillStock(Long voucherId) {
-        // 走 Caffeine 本地一级 + Redis 二级缓存，拦截秒杀页高频轮询读，不触 DB
-        Integer stock = seckillStockCache.getRemainStock(voucherId);
-        // Redis 无此券库存（未预热/秒杀不存在）返回 -1，便于前端区分"售罄(0)"与"不存在(-1)"
-        return stock == null ? -1 : stock;
+        String stock = redis.opsForValue().get(RedisConstants.SECKILL_STOCK_KEY + voucherId);
+        return stock == null ? -1 : Integer.parseInt(stock);
     }
 }

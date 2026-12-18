@@ -31,6 +31,7 @@ public class RefreshTokenInterceptor implements HandlerInterceptor {
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
         //1.获取请求头中的token
+        UserHolder.removeUser();
         String token = request.getHeader("authorization");
         //2.基于token获取redis中的用户
         if (StrUtil.isBlank(token)) {
@@ -45,15 +46,17 @@ public class RefreshTokenInterceptor implements HandlerInterceptor {
         //5.将查询到Hash数据转换为userDTO对象
         UserDTO userDTO = BeanUtil.fillBeanWithMap(map, new UserDTO(), false);
         //6.存在，保存用户信息到ThreadLocal
-        UserHolder.saveUser(userDTO);
+
         //7.刷新有效期
-        stringRedisTemplate.expire(userKey,30, TimeUnit.MINUTES);
+        if (Boolean.TRUE.equals(stringRedisTemplate.expire(userKey, 30, TimeUnit.MINUTES))) {
+            UserHolder.saveUser(userDTO);
+        }
         //放行
         return true;
     }
 
     @Override
     public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) throws Exception {
-        HandlerInterceptor.super.afterCompletion(request, response, handler, ex);
+        UserHolder.removeUser();
     }
 }

@@ -4,7 +4,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.annotation.RocketMQMessageListener;
 import org.apache.rocketmq.spring.core.RocketMQListener;
-import org.springframework.data.redis.core.StringRedisTemplate;
+import com.hmdp.utils.CacheClient;
 import org.springframework.stereotype.Component;
 
 /**
@@ -24,13 +24,13 @@ import org.springframework.stereotype.Component;
 )
 public class CacheDeleteListener implements RocketMQListener<String> {
 
-    private final StringRedisTemplate stringRedisTemplate;
+    private final CacheClient cacheClient;
 
     @Override
     public void onMessage(String key) {
         log.info("收到缓存删除补偿消息，key: {}", key);
         try {
-            stringRedisTemplate.delete(key);
+            cacheClient.invalidateShop(key);
             log.info("缓存删除补偿成功，key: {}", key);
         } catch (Exception e) {
             log.error("缓存删除补偿失败，key: {}，等待 RocketMQ 重投", key, e);

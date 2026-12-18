@@ -19,7 +19,7 @@ public interface IVoucherService extends IService<Voucher> {
     void addSeckillVoucher(Voucher voucher);
 
     /**
-     * 查询秒杀券实时剩余库存（走 Caffeine 本地一级 + Redis 二级缓存，不触 DB）
+     * 从 Redis 查询秒杀券剩余库存
      * <p>秒杀页轮询"还剩多少"的高频读用此接口，避免每次穿透单节点 Redis。</p>
      *
      * @param voucherId 秒杀券 id

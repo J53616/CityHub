@@ -2,6 +2,8 @@ package com.hmdp.controller;
 
 
 import com.hmdp.annotation.RateLimit;
+import com.hmdp.annotation.AdminOnly;
+import org.springframework.beans.factory.annotation.Value;
 import com.hmdp.dto.PayCallbackDTO;
 import com.hmdp.dto.Result;
 import com.hmdp.enums.LimitType;
@@ -39,8 +41,15 @@ public class VoucherOrderController {
      * 生产环境应校验签名并保证幂等，此处演示乐观锁状态流转。
      * </p>
      */
+    @Value("${cityhub.mock-payment:false}")
+    private boolean mockPayment;
+
+    @AdminOnly
     @PostMapping("pay/callback")
     public Result payCallback(@RequestBody PayCallbackDTO payCallbackDTO) {
+        if (!mockPayment) {
+            return Result.fail("模拟支付未启用");
+        }
         return voucherOrderService.payCallback(payCallbackDTO);
     }
 }
